@@ -19,7 +19,20 @@ const messaging = getMessaging();
 
 const REGION = "asia-southeast1";
 const DATABASE_INSTANCE = "txd-2-700e0-default-rtdb";
-const SOC_THRESHOLD = 80;
+// Notified while SOC is rising.
+const HIGH_MILESTONES = [80, 85, 90, 95, 100];
+// Notified while SOC is falling.
+const LOW_MILESTONES = [20, 15, 10, 5];
+
+// Highest milestone reached at this SOC, or 0 when below 80%.
+function getHighMilestone(soc) {
+  return HIGH_MILESTONES.filter((m) => soc >= m).pop() || 0;
+}
+
+// Lowest milestone reached at this SOC, or 0 when above 20%.
+function getLowMilestone(soc) {
+  return LOW_MILESTONES.filter((m) => soc <= m).pop() || 0;
+}
 
 // ======================================================
 // 1. FUNCTION TEST
@@ -40,7 +53,8 @@ exports.helloTXD = onRequest(
 );
 
 // ======================================================
-// 2. FUNCTION SOC 80% NOTIFICATION
+// 2. FUNCTION SOC MILESTONE NOTIFICATION
+//    Rising: 80, 85, 90, 95, 100% - Falling: 20, 15, 10, 5%
 // ======================================================
 
 exports.onBatterySOCChanged = onValueWritten(
@@ -80,9 +94,15 @@ exports.onBatterySOCChanged = onValueWritten(
       return;
     }
 
+    const newHigh = getHighMilestone(newSOC);
+    const newLow = getLowMilestone(newSOC);
+
+    // Last milestone notified; 0 means all milestones are armed.
     const stateRef = adminDB.ref(
       `TXD-3/devices/${deviceId}/notification_state`
     );
+    const highRef = stateRef.child("soc_last_milestone");
+    const lowRef = stateRef.child("soc_last_low_milestone");
 
     logger.info("SOC changed", {
       deviceId,
@@ -91,19 +111,20 @@ exports.onBatterySOCChanged = onValueWritten(
     });
 
     // ------------------------------------------
-    // B. SOC below 80%: re-arm notification
+    // B. SOC outside a milestone range: re-arm that range
     // ------------------------------------------
 
-    if (newSOC < SOC_THRESHOLD) {
-      await stateRef.child("soc80_sent").set(false);
+    const rearmTasks = [];
 
-      logger.info("SOC below threshold. Notification re-armed.", {
-        deviceId,
-        newSOC,
-      });
-
-      return;
+    if (newHigh === 0) {
+      rearmTasks.push(highRef.set(0));
     }
+
+    if (newLow === 0) {
+      rearmTasks.push(lowRef.set(0));
+    }
+
+    await Promise.all(rearmTasks);
 
     // ------------------------------------------
     // C. Ignore first SOC write
@@ -129,11 +150,29 @@ exports.onBatterySOCChanged = onValueWritten(
     }
 
     // ------------------------------------------
-    // D. Only trigger when crossing 80%
+    // D. Only trigger when reaching a new milestone
     // ------------------------------------------
 
-    if (oldSOC >= SOC_THRESHOLD || newSOC < SOC_THRESHOLD) {
-      logger.info("SOC has not crossed threshold.", {
+    if (newSOC === oldSOC) {
+      return;
+    }
+
+    const isLow = newSOC < oldSOC;
+
+    // Re-arm the milestones that SOC has moved back past.
+    if (isLow && newHigh !== 0) {
+      await highRef.set(newHigh);
+    } else if (!isLow && newLow !== 0) {
+      await lowRef.set(newLow);
+    }
+
+    const newMilestone = isLow ? newLow : newHigh;
+    const oldMilestone = isLow
+      ? getLowMilestone(oldSOC)
+      : getHighMilestone(oldSOC);
+
+    if (newMilestone === 0 || newMilestone === oldMilestone) {
+      logger.info("SOC has not reached a new milestone.", {
         deviceId,
         oldSOC,
         newSOC,
@@ -142,10 +181,13 @@ exports.onBatterySOCChanged = onValueWritten(
       return;
     }
 
-    logger.info("SOC crossed 80% threshold!", {
+    const milestoneRef = isLow ? lowRef : highRef;
+
+    logger.info("SOC reached a new milestone!", {
       deviceId,
       oldSOC,
       newSOC,
+      milestone: newMilestone,
     });
 
     // ------------------------------------------
@@ -206,19 +248,26 @@ exports.onBatterySOCChanged = onValueWritten(
     // F. Prevent duplicate notifications
     // ------------------------------------------
 
-    const claim = await stateRef.child("soc80_sent").transaction(
-      (current) => {
-        if (current === true) {
-          return;
-        }
+    let previousMilestone = 0;
 
-        return true;
+    const claim = await milestoneRef.transaction((current) => {
+      previousMilestone = Number(current) || 0;
+
+      const alreadySent = isLow
+        ? previousMilestone !== 0 && previousMilestone <= newMilestone
+        : previousMilestone >= newMilestone;
+
+      if (alreadySent) {
+        return;
       }
-    );
+
+      return newMilestone;
+    });
 
     if (!claim.committed) {
-      logger.info("SOC 80 notification already sent.", {
+      logger.info("SOC milestone notification already sent.", {
         deviceId,
+        milestone: newMilestone,
       });
 
       return;
@@ -247,11 +296,13 @@ exports.onBatterySOCChanged = onValueWritten(
 
           notification: {
             title: "TXD Battery",
-            body: `Battery SOC has reached ${newSOC}%!`,
+            body: isLow
+              ? `Battery is low: SOC is down to ${newSOC}%!`
+              : `Battery SOC has reached ${newSOC}%!`,
           },
 
           data: {
-            type: "SOC_80",
+            type: `SOC_${newMilestone}`,
             deviceId: String(deviceId),
             soc: String(newSOC),
           },
@@ -308,8 +359,6 @@ exports.onBatterySOCChanged = onValueWritten(
       // ------------------------------------------
 
       if (totalSuccess === 0) {
-        await stateRef.child("soc80_sent").set(false);
-
         logger.error("All FCM notifications failed", {
           deviceId,
           totalSuccess,
@@ -329,7 +378,12 @@ exports.onBatterySOCChanged = onValueWritten(
     } catch (error) {
       // Allow retry if the entire sending operation failed.
       if (totalSuccess === 0) {
-        await stateRef.child("soc80_sent").set(false);
+        // Keep the state if a newer event has already changed it.
+        await milestoneRef.transaction((current) =>
+          current === null || current === newMilestone
+            ? previousMilestone
+            : undefined
+        );
       }
 
       logger.error("SOC notification failed", {
