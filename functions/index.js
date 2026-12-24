@@ -19,6 +19,7 @@ const messaging = getMessaging();
 
 const REGION = "asia-southeast1";
 const DATABASE_INSTANCE = "txd-2-700e0-default-rtdb";
+const DEVICES_ROOT = "TXD-5/devices";
 // Notified while SOC is rising.
 const HIGH_MILESTONES = [80, 85, 90, 95, 100];
 // Notified while SOC is falling.
@@ -59,7 +60,7 @@ exports.helloTXD = onRequest(
 
 exports.onBatterySOCChanged = onValueWritten(
   {
-    ref: "/TXD-3/devices/{deviceId}/CAN/battery/soc",
+    ref: `/${DEVICES_ROOT}/{deviceId}/CAN/battery/soc`,
     instance: DATABASE_INSTANCE,
     region: REGION,
     retry: true,
@@ -99,7 +100,7 @@ exports.onBatterySOCChanged = onValueWritten(
 
     // Last milestone notified; 0 means all milestones are armed.
     const stateRef = adminDB.ref(
-      `TXD-3/devices/${deviceId}/notification_state`
+      `${DEVICES_ROOT}/${deviceId}/notification_state`
     );
     const highRef = stateRef.child("soc_last_milestone");
     const lowRef = stateRef.child("soc_last_low_milestone");
@@ -195,14 +196,15 @@ exports.onBatterySOCChanged = onValueWritten(
     // ------------------------------------------
 
     const tokenRef = adminDB.ref(
-      `TXD-3/devices/${deviceId}/fcm_tokens`
+      `${DEVICES_ROOT}/${deviceId}/fcm_tokens`
     );
 
     const tokenSnapshot = await tokenRef.get();
 
     if (!tokenSnapshot.exists()) {
       logger.warn("No FCM tokens found", { deviceId });
-      throw new Error(`No FCM tokens found for device ${deviceId}`);
+      // Not a transient error: do not retry.
+      return;
     }
 
     const users = tokenSnapshot.val();
@@ -241,7 +243,8 @@ exports.onBatterySOCChanged = onValueWritten(
 
     if (tokens.length === 0) {
       logger.warn("No active FCM tokens", { deviceId });
-      throw new Error(`No active FCM tokens for device ${deviceId}`);
+      // Not a transient error: do not retry.
+      return;
     }
 
     // ------------------------------------------
