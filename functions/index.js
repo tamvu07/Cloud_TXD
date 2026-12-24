@@ -20,19 +20,96 @@ const messaging = getMessaging();
 const REGION = "asia-southeast1";
 const DATABASE_INSTANCE = "txd-2-700e0-default-rtdb";
 const DEVICES_ROOT = "TXD-5/devices";
-// Notified while SOC is rising.
-const HIGH_MILESTONES = [80, 85, 90, 95, 100];
-// Notified while SOC is falling.
-const LOW_MILESTONES = [20, 15, 10, 5];
+// Used when notification_config is missing or invalid.
+const DEFAULT_SOC_MODE = "multi";
+// Rising SOC.
+const DEFAULT_SOC_TARGET = 80;
+const MIN_SOC_TARGET = 10;
+const MAX_SOC_TARGET = 100;
+// Falling SOC.
+const DEFAULT_SOC_LOW_TARGET = 20;
+const MIN_SOC_LOW_TARGET = 5;
+const MAX_SOC_LOW_TARGET = 50;
+// Gap between two milestones in "multi" mode.
+const SOC_STEP = 5;
+// A milestone can notify again only after SOC moves back more than this past it.
+const SOC_REARM_GAP = 5;
+// Stands for the 0% milestone in soc_last_low_milestone, where 0 already means
+// "nothing sent yet".
+const EMPTY_MILESTONE = -1;
 
-// Highest milestone reached at this SOC, or 0 when below 80%.
-function getHighMilestone(soc) {
-  return HIGH_MILESTONES.filter((m) => soc >= m).pop() || 0;
+function parseModeAndTarget(rawMode, rawTarget, { min, max, fallback }) {
+  const mode = ["single", "multi"].includes(rawMode)
+    ? rawMode
+    : DEFAULT_SOC_MODE;
+  const value = Number(rawTarget);
+  const target =
+    Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+
+  return { mode, target, key: `${mode}:${target}` };
 }
 
-// Lowest milestone reached at this SOC, or 0 when above 20%.
-function getLowMilestone(soc) {
-  return LOW_MILESTONES.filter((m) => soc <= m).pop() || 0;
+// notification_config: {
+//   soc_high_mode: "single" | "multi",  soc_high_target: 10-100  (rising)
+//   soc_low_mode: "single" | "multi",   soc_low_target: 5-50     (falling)
+// }
+function parseSocConfig(config) {
+  return {
+    high: parseModeAndTarget(config?.soc_high_mode, config?.soc_high_target, {
+      min: MIN_SOC_TARGET,
+      max: MAX_SOC_TARGET,
+      fallback: DEFAULT_SOC_TARGET,
+    }),
+    low: parseModeAndTarget(config?.soc_low_mode, config?.soc_low_target, {
+      min: MIN_SOC_LOW_TARGET,
+      max: MAX_SOC_LOW_TARGET,
+      fallback: DEFAULT_SOC_LOW_TARGET,
+    }),
+  };
+}
+
+// single: [target] - multi: target, target + 5, ... up to 100.
+function getHighMilestones({ mode, target }) {
+  if (mode === "single") {
+    return [target];
+  }
+
+  const milestones = [];
+
+  for (let m = target; m <= 100; m += SOC_STEP) {
+    milestones.push(m);
+  }
+
+  return milestones;
+}
+
+// Highest milestone reached at this SOC, or 0 when below all of them.
+function getHighMilestone(soc, milestones) {
+  return milestones.filter((m) => soc >= m).pop() || 0;
+}
+
+// single: [target] - multi: target, target - 5, ... down to 0 (EMPTY_MILESTONE).
+function getLowMilestones({ mode, target }) {
+  if (mode === "single") {
+    return [target];
+  }
+
+  const milestones = [];
+
+  for (let m = target; m > 0; m -= SOC_STEP) {
+    milestones.push(m);
+  }
+
+  return [...milestones, EMPTY_MILESTONE];
+}
+
+// Lowest milestone reached at this SOC, or 0 when above all of them.
+function getLowMilestone(soc, milestones) {
+  return (
+    milestones
+      .filter((m) => soc <= (m === EMPTY_MILESTONE ? 0 : m))
+      .pop() || 0
+  );
 }
 
 // ======================================================
@@ -55,7 +132,8 @@ exports.helloTXD = onRequest(
 
 // ======================================================
 // 2. FUNCTION SOC MILESTONE NOTIFICATION
-//    Rising: 80, 85, 90, 95, 100% - Falling: 20, 15, 10, 5%
+//    Rising: set by notification_config (default 80, 85, 90, 95, 100%)
+//    Falling: set by notification_config (default 20, 15, 10, 5, 0%)
 // ======================================================
 
 exports.onBatterySOCChanged = onValueWritten(
@@ -95,9 +173,6 @@ exports.onBatterySOCChanged = onValueWritten(
       return;
     }
 
-    const newHigh = getHighMilestone(newSOC);
-    const newLow = getLowMilestone(newSOC);
-
     // Last milestone notified; 0 means all milestones are armed.
     const stateRef = adminDB.ref(
       `${DEVICES_ROOT}/${deviceId}/notification_state`
@@ -105,27 +180,75 @@ exports.onBatterySOCChanged = onValueWritten(
     const highRef = stateRef.child("soc_last_milestone");
     const lowRef = stateRef.child("soc_last_low_milestone");
 
+    const [socSnapshot, configSnapshot, stateSnapshot] = await Promise.all([
+      adminDB.ref(`${DEVICES_ROOT}/${deviceId}/CAN/battery/soc`).get(),
+      adminDB.ref(`${DEVICES_ROOT}/${deviceId}/notification_config`).get(),
+      stateRef.get(),
+    ]);
+
+    // The device may have been deleted since this event fired (late event or
+    // retry). Writing notification_state now would create it again.
+    if (!socSnapshot.exists()) {
+      logger.warn("Device no longer exists. Nothing written.", { deviceId });
+      return;
+    }
+
+    const socConfig = parseSocConfig(configSnapshot.val());
+    const highMilestones = getHighMilestones(socConfig.high);
+    const lowMilestones = getLowMilestones(socConfig.low);
+    const newHigh = getHighMilestone(newSOC, highMilestones);
+    const newLow = getLowMilestone(newSOC, lowMilestones);
+
     logger.info("SOC changed", {
       deviceId,
       oldSOC: oldValue,
       newSOC,
+      highConfig: socConfig.high.key,
+      lowConfig: socConfig.low.key,
     });
 
     // ------------------------------------------
-    // B. SOC outside a milestone range: re-arm that range
+    // B. Re-arm milestones
     // ------------------------------------------
 
-    const rearmTasks = [];
+    // Config changed: milestones sent under the old config no longer count.
+    const state = stateSnapshot.val() || {};
+    const previousHighKey =
+      state.soc_config_key ?? `${DEFAULT_SOC_MODE}:${DEFAULT_SOC_TARGET}`;
+    const previousLowKey =
+      state.soc_low_config_key ??
+      `${DEFAULT_SOC_MODE}:${DEFAULT_SOC_LOW_TARGET}`;
+    const configUpdates = {};
 
-    if (newHigh === 0) {
-      rearmTasks.push(highRef.set(0));
+    if (previousHighKey !== socConfig.high.key) {
+      configUpdates.soc_last_milestone = 0;
+      configUpdates.soc_config_key = socConfig.high.key;
     }
 
-    if (newLow === 0) {
-      rearmTasks.push(lowRef.set(0));
+    if (previousLowKey !== socConfig.low.key) {
+      configUpdates.soc_last_low_milestone = 0;
+      configUpdates.soc_low_config_key = socConfig.low.key;
     }
 
-    await Promise.all(rearmTasks);
+    if (Object.keys(configUpdates).length > 0) {
+      await stateRef.update(configUpdates);
+    }
+
+    // Only ever re-arms, and keeps a milestone as sent until SOC is more than
+    // SOC_REARM_GAP past it, so 80 -> 79 -> 80 or 20 -> 21 -> 20 does not repeat.
+    const heldHigh = getHighMilestone(newSOC + SOC_REARM_GAP, highMilestones);
+    const heldLow = getLowMilestone(newSOC - SOC_REARM_GAP, lowMilestones);
+
+    await Promise.all([
+      highRef.transaction((current) =>
+        Math.min(Number(current) || 0, heldHigh)
+      ),
+      lowRef.transaction((current) => {
+        const sent = Number(current) || 0;
+
+        return sent === 0 || heldLow === 0 ? 0 : Math.max(sent, heldLow);
+      }),
+    ]);
 
     // ------------------------------------------
     // C. Ignore first SOC write
@@ -160,17 +283,10 @@ exports.onBatterySOCChanged = onValueWritten(
 
     const isLow = newSOC < oldSOC;
 
-    // Re-arm the milestones that SOC has moved back past.
-    if (isLow && newHigh !== 0) {
-      await highRef.set(newHigh);
-    } else if (!isLow && newLow !== 0) {
-      await lowRef.set(newLow);
-    }
-
     const newMilestone = isLow ? newLow : newHigh;
     const oldMilestone = isLow
-      ? getLowMilestone(oldSOC)
-      : getHighMilestone(oldSOC);
+      ? getLowMilestone(oldSOC, lowMilestones)
+      : getHighMilestone(oldSOC, highMilestones);
 
     if (newMilestone === 0 || newMilestone === oldMilestone) {
       logger.info("SOC has not reached a new milestone.", {
@@ -183,12 +299,14 @@ exports.onBatterySOCChanged = onValueWritten(
     }
 
     const milestoneRef = isLow ? lowRef : highRef;
+    const milestonePercent =
+      newMilestone === EMPTY_MILESTONE ? 0 : newMilestone;
 
     logger.info("SOC reached a new milestone!", {
       deviceId,
       oldSOC,
       newSOC,
-      milestone: newMilestone,
+      milestone: milestonePercent,
     });
 
     // ------------------------------------------
@@ -270,7 +388,7 @@ exports.onBatterySOCChanged = onValueWritten(
     if (!claim.committed) {
       logger.info("SOC milestone notification already sent.", {
         deviceId,
-        milestone: newMilestone,
+        milestone: milestonePercent,
       });
 
       return;
@@ -282,6 +400,15 @@ exports.onBatterySOCChanged = onValueWritten(
 
     let totalSuccess = 0;
     let totalFailure = 0;
+
+    let body = `Battery SOC has reached ${newSOC}%!`;
+
+    if (isLow) {
+      body =
+        newSOC === 0
+          ? "Battery is empty: SOC is 0%!"
+          : `Battery is low: SOC is down to ${newSOC}%!`;
+    }
 
     try {
       logger.info("Sending SOC notification", {
@@ -299,13 +426,13 @@ exports.onBatterySOCChanged = onValueWritten(
 
           notification: {
             title: "TXD Battery",
-            body: isLow
-              ? `Battery is low: SOC is down to ${newSOC}%!`
-              : `Battery SOC has reached ${newSOC}%!`,
+            body,
           },
 
           data: {
-            type: `SOC_${newMilestone}`,
+            type: `SOC_${milestonePercent}`,
+            direction: isLow ? "low" : "high",
+            milestone: String(milestonePercent),
             deviceId: String(deviceId),
             soc: String(newSOC),
           },
@@ -382,11 +509,15 @@ exports.onBatterySOCChanged = onValueWritten(
       // Allow retry if the entire sending operation failed.
       if (totalSuccess === 0) {
         // Keep the state if a newer event has already changed it.
-        await milestoneRef.transaction((current) =>
-          current === null || current === newMilestone
-            ? previousMilestone
-            : undefined
-        );
+        await milestoneRef.transaction((current) => {
+          // null: not loaded yet, or the device was deleted. Returning null
+          // creates nothing, and runs again if the server has a value.
+          if (current === null) {
+            return null;
+          }
+
+          return current === newMilestone ? previousMilestone : undefined;
+        });
       }
 
       logger.error("SOC notification failed", {
