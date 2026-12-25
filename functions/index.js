@@ -112,6 +112,116 @@ function getLowMilestone(soc, milestones) {
   );
 }
 
+// Active FCM tokens of a device: Map of token -> database refs holding it.
+// Structure:
+// fcm_tokens/{uid}/{installationID}/token
+// fcm_tokens/{uid}/{installationID}/enabled
+async function getActiveTokens(deviceId) {
+  const tokenRef = adminDB.ref(`${DEVICES_ROOT}/${deviceId}/fcm_tokens`);
+  const users = (await tokenRef.get()).val() || {};
+  const tokenMap = new Map();
+
+  for (const [uid, installations] of Object.entries(users)) {
+    if (!installations || typeof installations !== "object") {
+      continue;
+    }
+
+    for (const [installationID, item] of Object.entries(installations)) {
+      if (
+        item &&
+        item.enabled === true &&
+        typeof item.token === "string" &&
+        item.token.trim().length > 0
+      ) {
+        const token = item.token.trim();
+
+        if (!tokenMap.has(token)) {
+          tokenMap.set(token, []);
+        }
+
+        tokenMap.get(token).push(tokenRef.child(`${uid}/${installationID}`));
+      }
+    }
+  }
+
+  return tokenMap;
+}
+
+// Sends to every token and removes the invalid ones. When nothing could be
+// sent, calls rollback() so a retry can send again. Rethrows every error.
+async function sendNotification({ deviceId, tokenMap, body, data, rollback }) {
+  const tokens = Array.from(tokenMap.keys());
+  let totalSuccess = 0;
+  let totalFailure = 0;
+
+  try {
+    logger.info("Sending notification", {
+      deviceId,
+      type: data.type,
+      tokenCount: tokens.length,
+    });
+
+    // FCM multicast supports up to 500 tokens per batch.
+    for (let i = 0; i < tokens.length; i += 500) {
+      const batch = tokens.slice(i, i + 500);
+
+      const response = await messaging.sendEachForMulticast({
+        tokens: batch,
+        notification: { title: "TXD Battery", body },
+        data,
+        apns: { payload: { aps: { sound: "default" } } },
+      });
+
+      totalSuccess += response.successCount;
+      totalFailure += response.failureCount;
+
+      // Remove invalid FCM tokens.
+      const cleanupTasks = [];
+
+      response.responses.forEach((result, index) => {
+        const errorCode = result.error?.code;
+
+        if (
+          !result.success &&
+          (errorCode === "messaging/registration-token-not-registered" ||
+            errorCode === "messaging/invalid-registration-token")
+        ) {
+          for (const path of tokenMap.get(batch[index]) || []) {
+            cleanupTasks.push(path.remove());
+          }
+        }
+      });
+
+      await Promise.all(cleanupTasks);
+    }
+
+    if (totalSuccess === 0) {
+      throw new Error("All FCM notifications failed");
+    }
+
+    logger.info("Notification completed", {
+      deviceId,
+      type: data.type,
+      totalSuccess,
+      totalFailure,
+    });
+  } catch (error) {
+    if (totalSuccess === 0) {
+      await rollback();
+    }
+
+    logger.error("Notification failed", {
+      deviceId,
+      type: data.type,
+      totalSuccess,
+      totalFailure,
+      error: error.message,
+    });
+
+    throw error;
+  }
+}
+
 // ======================================================
 // 1. FUNCTION TEST
 // ======================================================
@@ -313,53 +423,9 @@ exports.onBatterySOCChanged = onValueWritten(
     // E. Read FCM tokens
     // ------------------------------------------
 
-    const tokenRef = adminDB.ref(
-      `${DEVICES_ROOT}/${deviceId}/fcm_tokens`
-    );
+    const tokenMap = await getActiveTokens(deviceId);
 
-    const tokenSnapshot = await tokenRef.get();
-
-    if (!tokenSnapshot.exists()) {
-      logger.warn("No FCM tokens found", { deviceId });
-      // Not a transient error: do not retry.
-      return;
-    }
-
-    const users = tokenSnapshot.val();
-    const tokenMap = new Map();
-
-    // Structure:
-    // fcm_tokens/{uid}/{installationID}/token
-    // fcm_tokens/{uid}/{installationID}/enabled
-
-    for (const [uid, installations] of Object.entries(users)) {
-      if (!installations || typeof installations !== "object") {
-        continue;
-      }
-
-      for (const [installationID, item] of Object.entries(installations)) {
-        if (
-          item &&
-          item.enabled === true &&
-          typeof item.token === "string" &&
-          item.token.trim().length > 0
-        ) {
-          const token = item.token.trim();
-
-          if (!tokenMap.has(token)) {
-            tokenMap.set(token, []);
-          }
-
-          tokenMap.get(token).push(
-            tokenRef.child(`${uid}/${installationID}`)
-          );
-        }
-      }
-    }
-
-    const tokens = Array.from(tokenMap.keys());
-
-    if (tokens.length === 0) {
+    if (tokenMap.size === 0) {
       logger.warn("No active FCM tokens", { deviceId });
       // Not a transient error: do not retry.
       return;
@@ -398,9 +464,6 @@ exports.onBatterySOCChanged = onValueWritten(
     // G. Send FCM notifications
     // ------------------------------------------
 
-    let totalSuccess = 0;
-    let totalFailure = 0;
-
     let body = `Battery SOC has reached ${newSOC}%!`;
 
     if (isLow) {
@@ -410,106 +473,20 @@ exports.onBatterySOCChanged = onValueWritten(
           : `Battery is low: SOC is down to ${newSOC}%!`;
     }
 
-    try {
-      logger.info("Sending SOC notification", {
-        deviceId,
-        soc: newSOC,
-        tokenCount: tokens.length,
-      });
-
-      // FCM multicast supports up to 500 tokens per batch.
-      for (let i = 0; i < tokens.length; i += 500) {
-        const batch = tokens.slice(i, i + 500);
-
-        const response = await messaging.sendEachForMulticast({
-          tokens: batch,
-
-          notification: {
-            title: "TXD Battery",
-            body,
-          },
-
-          data: {
-            type: `SOC_${milestonePercent}`,
-            direction: isLow ? "low" : "high",
-            milestone: String(milestonePercent),
-            deviceId: String(deviceId),
-            soc: String(newSOC),
-          },
-
-          apns: {
-            payload: {
-              aps: {
-                sound: "default",
-              },
-            },
-          },
-        });
-
-        totalSuccess += response.successCount;
-        totalFailure += response.failureCount;
-
-        logger.info("FCM batch result", {
-          deviceId,
-          successCount: response.successCount,
-          failureCount: response.failureCount,
-        });
-
-        // ------------------------------------------
-        // H. Remove invalid FCM tokens
-        // ------------------------------------------
-
-        const cleanupTasks = [];
-
-        response.responses.forEach((result, index) => {
-          if (result.success) {
-            return;
-          }
-
-          const errorCode = result.error?.code;
-
-          if (
-            errorCode === "messaging/registration-token-not-registered" ||
-            errorCode === "messaging/invalid-registration-token"
-          ) {
-            const invalidToken = batch[index];
-            const paths = tokenMap.get(invalidToken) || [];
-
-            for (const path of paths) {
-              cleanupTasks.push(path.remove());
-            }
-          }
-        });
-
-        await Promise.all(cleanupTasks);
-      }
-
-      // ------------------------------------------
-      // I. Handle FCM results
-      // ------------------------------------------
-
-      if (totalSuccess === 0) {
-        logger.error("All FCM notifications failed", {
-          deviceId,
-          totalSuccess,
-          totalFailure,
-        });
-
-        throw new Error("All FCM notifications failed");
-      }
-
-      logger.info("SOC notification completed", {
-        deviceId,
-        soc: newSOC,
-        totalSuccess,
-        totalFailure,
-      });
-
-    } catch (error) {
-      // Allow retry if the entire sending operation failed.
-      if (totalSuccess === 0) {
-        // Keep the state if a newer event has already changed it.
-        await milestoneRef.transaction((current) => {
+    await sendNotification({
+      deviceId,
+      tokenMap,
+      body,
+      data: {
+        type: `SOC_${milestonePercent}`,
+        direction: isLow ? "low" : "high",
+        milestone: String(milestonePercent),
+        deviceId: String(deviceId),
+        soc: String(newSOC),
+      },
+      // Keep the state if a newer event has already changed it.
+      rollback: () =>
+        milestoneRef.transaction((current) => {
           // null: not loaded yet, or the device was deleted. Returning null
           // creates nothing, and runs again if the server has a value.
           if (current === null) {
@@ -517,15 +494,139 @@ exports.onBatterySOCChanged = onValueWritten(
           }
 
           return current === newMilestone ? previousMilestone : undefined;
-        });
-      }
+        }),
+    });
+  }
+);
 
-      logger.error("SOC notification failed", {
+// ======================================================
+// 3. FUNCTION CHARGE STATE NOTIFICATION
+//    charge_state: "charging" | "unplugged"
+// ======================================================
+
+const CHARGE_STATES = ["charging", "unplugged"];
+
+function getChargeBody(chargeState, soc, remainMin) {
+  const hasSOC = typeof soc === "number" && soc >= 0 && soc <= 100;
+  const socText = hasSOC ? ` SOC is ${soc}%.` : "";
+
+  if (chargeState === "unplugged") {
+    return `Charger unplugged.${socText}`;
+  }
+
+  const remainText =
+    typeof remainMin === "number" && remainMin > 0
+      ? ` About ${Math.round(remainMin)} min remaining.`
+      : "";
+
+  return `Battery is charging.${socText}${remainText}`;
+}
+
+exports.onChargeStateChanged = onValueWritten(
+  {
+    ref: `/${DEVICES_ROOT}/{deviceId}/CAN/battery/charge_state`,
+    instance: DATABASE_INSTANCE,
+    region: REGION,
+    retry: true,
+  },
+  async (event) => {
+    const deviceId = event.params.deviceId;
+    const oldState = event.data.before.val();
+    const newState = event.data.after.val();
+
+    if (!CHARGE_STATES.includes(newState)) {
+      logger.info("Charge state ignored", { deviceId, newState });
+      return;
+    }
+
+    const batterySnapshot = await adminDB
+      .ref(`${DEVICES_ROOT}/${deviceId}/CAN/battery`)
+      .get();
+    const battery = batterySnapshot.val() || {};
+
+    // Late event or retry: the state has changed again, or the device was
+    // deleted. Writing notification_state now would create it again.
+    if (battery.charge_state !== newState) {
+      logger.info("Charge state is outdated. No notification.", {
         deviceId,
-        error: error.message,
+        newState,
+      });
+      return;
+    }
+
+    // Claim this state so duplicate events do not notify twice.
+    const lastStateRef = adminDB.ref(
+      `${DEVICES_ROOT}/${deviceId}/notification_state/charge_last_state`
+    );
+    let previousState = null;
+
+    const claim = await lastStateRef.transaction((current) => {
+      previousState = current;
+
+      return current === newState ? undefined : newState;
+    });
+
+    if (!claim.committed) {
+      logger.info("Charge state already notified.", { deviceId, newState });
+      return;
+    }
+
+    // First write: only remember the state.
+    if (oldState === null && previousState === null) {
+      logger.info("First charge state write. No notification.", {
+        deviceId,
+        newState,
+      });
+      return;
+    }
+
+    // Keep the state if a newer event has already changed it.
+    const rollback = () =>
+      lastStateRef.transaction((current) => {
+        if (current === null) {
+          return null;
+        }
+
+        return current === newState ? previousState : undefined;
       });
 
+    let tokenMap;
+
+    try {
+      tokenMap = await getActiveTokens(deviceId);
+    } catch (error) {
+      await rollback();
       throw error;
     }
+
+    if (tokenMap.size === 0) {
+      logger.warn("No active FCM tokens", { deviceId });
+      // Not a transient error: do not retry.
+      return;
+    }
+
+    const { soc, charge_remain_min: remainMin } = battery;
+    const data = {
+      type: newState === "charging" ? "CHARGE_STARTED" : "CHARGE_UNPLUGGED",
+      charge_state: newState,
+      deviceId: String(deviceId),
+    };
+
+    // FCM data values must be strings.
+    if (soc !== undefined) {
+      data.soc = String(soc);
+    }
+
+    if (newState === "charging" && remainMin !== undefined) {
+      data.charge_remain_min = String(remainMin);
+    }
+
+    await sendNotification({
+      deviceId,
+      tokenMap,
+      body: getChargeBody(newState, soc, remainMin),
+      data,
+      rollback,
+    });
   }
 );
