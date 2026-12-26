@@ -505,6 +505,50 @@ exports.onBatterySOCChanged = onValueWritten(
 // ======================================================
 
 const CHARGE_STATES = ["charging", "unplugged"];
+// States that start a new charge session. "full" is not one of them: the
+// device can briefly go unplugged -> full -> unplugged after charging ends.
+const SESSION_START_STATES = ["charging", "almost_full"];
+
+// Tracks the charge session. A new one re-arms the SOC 100% and charge full
+// notifications, so each session can send them once even if SOC never dropped
+// more than SOC_REARM_GAP. One transaction, so a retry cannot do half of it.
+async function updateChargeSession(deviceId, chargeState) {
+  const active = SESSION_START_STATES.includes(chargeState);
+
+  if (!active && chargeState !== "unplugged") {
+    return;
+  }
+
+  let started = false;
+
+  await adminDB
+    .ref(`${DEVICES_ROOT}/${deviceId}/notification_state`)
+    .transaction((current) => {
+      const state = current || {};
+
+      started = active && state.charge_session_active !== true;
+
+      const next = { ...state, charge_session_active: active };
+
+      if (started) {
+        // 99: only the 100% milestone can notify again, not the lower ones.
+        next.soc_last_milestone = Math.min(
+          Number(state.soc_last_milestone) || 0,
+          99
+        );
+        next.charge_full_notified = null;
+      }
+
+      return next;
+    });
+
+  if (started) {
+    logger.info("New charge session. Full notifications re-armed.", {
+      deviceId,
+      chargeState,
+    });
+  }
+}
 
 function getChargeBody(chargeState, soc, remainMin) {
   const hasSOC = typeof soc === "number" && soc >= 0 && soc <= 100;
@@ -534,7 +578,10 @@ exports.onChargeStateChanged = onValueWritten(
     const oldState = event.data.before.val();
     const newState = event.data.after.val();
 
-    if (!CHARGE_STATES.includes(newState)) {
+    if (
+      !CHARGE_STATES.includes(newState) &&
+      !SESSION_START_STATES.includes(newState)
+    ) {
       logger.info("Charge state ignored", { deviceId, newState });
       return;
     }
@@ -551,6 +598,13 @@ exports.onChargeStateChanged = onValueWritten(
         deviceId,
         newState,
       });
+      return;
+    }
+
+    await updateChargeSession(deviceId, newState);
+
+    // "almost_full" only affects the session; it has no notification.
+    if (!CHARGE_STATES.includes(newState)) {
       return;
     }
 
@@ -635,7 +689,8 @@ exports.onChargeStateChanged = onValueWritten(
 // 4. FUNCTION CHARGE FULL NOTIFICATION
 //    Sent on top of the SOC 100% notification, when soc = 100 and
 //    charge_full = true. Either value can be the last one to arrive, so both
-//    are watched; charge_full_notified keeps it to one notification.
+//    are watched; charge_full_notified keeps it to one notification until the
+//    next charge session, or until SOC drops below 95%.
 // ======================================================
 
 // Leaves time for the SOC 100% notification to go out first.
