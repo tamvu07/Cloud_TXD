@@ -630,3 +630,115 @@ exports.onChargeStateChanged = onValueWritten(
     });
   }
 );
+
+// ======================================================
+// 4. FUNCTION CHARGE FULL NOTIFICATION
+//    Sent on top of the SOC 100% notification, when soc = 100 and
+//    charge_full = true. Either value can be the last one to arrive, so both
+//    are watched; charge_full_notified keeps it to one notification.
+// ======================================================
+
+// Leaves time for the SOC 100% notification to go out first.
+const CHARGE_FULL_DELAY_MS = 5000;
+
+function getChargeFullRef(deviceId) {
+  return adminDB.ref(
+    `${DEVICES_ROOT}/${deviceId}/notification_state/charge_full_notified`
+  );
+}
+
+async function notifyChargeFull(deviceId) {
+  await new Promise((resolve) => setTimeout(resolve, CHARGE_FULL_DELAY_MS));
+
+  // Read after the delay. Also covers late events and deleted devices.
+  const batterySnapshot = await adminDB
+    .ref(`${DEVICES_ROOT}/${deviceId}/CAN/battery`)
+    .get();
+  const battery = batterySnapshot.val() || {};
+
+  if (Number(battery.soc) !== 100 || battery.charge_full !== true) {
+    logger.info("Battery is not fully charged. No notification.", {
+      deviceId,
+      soc: battery.soc,
+      chargeFull: battery.charge_full,
+    });
+    return;
+  }
+
+  const tokenMap = await getActiveTokens(deviceId);
+
+  if (tokenMap.size === 0) {
+    logger.warn("No active FCM tokens", { deviceId });
+    // Not a transient error: do not retry.
+    return;
+  }
+
+  const fullRef = getChargeFullRef(deviceId);
+  const claim = await fullRef.transaction((current) =>
+    current === true ? undefined : true
+  );
+
+  if (!claim.committed) {
+    logger.info("Charge full already notified.", { deviceId });
+    return;
+  }
+
+  await sendNotification({
+    deviceId,
+    tokenMap,
+    body: "Battery is fully charged!",
+    data: {
+      type: "CHARGE_FULL",
+      charge_full: "true",
+      deviceId: String(deviceId),
+      soc: String(battery.soc),
+    },
+    rollback: () => fullRef.remove(),
+  });
+}
+
+exports.onChargeFullChanged = onValueWritten(
+  {
+    ref: `/${DEVICES_ROOT}/{deviceId}/CAN/battery/charge_full`,
+    instance: DATABASE_INSTANCE,
+    region: REGION,
+    retry: true,
+  },
+  async (event) => {
+    // First write (before is null): no notification, same as SOC.
+    if (!event.data.before.exists() || event.data.after.val() !== true) {
+      return;
+    }
+
+    await notifyChargeFull(event.params.deviceId);
+  }
+);
+
+exports.onBatterySOCFull = onValueWritten(
+  {
+    ref: `/${DEVICES_ROOT}/{deviceId}/CAN/battery/soc`,
+    instance: DATABASE_INSTANCE,
+    region: REGION,
+    retry: true,
+  },
+  async (event) => {
+    const deviceId = event.params.deviceId;
+
+    // Deleted value or first write.
+    if (!event.data.before.exists() || !event.data.after.exists()) {
+      return;
+    }
+
+    const newSOC = Number(event.data.after.val());
+
+    // Re-arm at the same point as the SOC 100% milestone.
+    if (newSOC + SOC_REARM_GAP < 100) {
+      await getChargeFullRef(deviceId).remove();
+      return;
+    }
+
+    if (newSOC === 100) {
+      await notifyChargeFull(deviceId);
+    }
+  }
+);
