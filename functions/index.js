@@ -1,6 +1,6 @@
 
 const { setGlobalOptions } = require("firebase-functions");
-const { onRequest } = require("firebase-functions/v2/https");
+// const { onRequest } = require("firebase-functions/v2/https");
 const { onValueWritten } = require("firebase-functions/v2/database");
 const logger = require("firebase-functions/logger");
 
@@ -226,19 +226,19 @@ async function sendNotification({ deviceId, tokenMap, body, data, rollback }) {
 // 1. FUNCTION TEST
 // ======================================================
 
-exports.helloTXD = onRequest(
-  { region: REGION },
-  (req, res) => {
-    logger.info("TXD Cloud Functions is running");
-
-    res.status(200).json({
-      success: true,
-      message: "Hello TXD! Cloud Functions is working.",
-      project: "txd-2-700e0",
-      region: REGION,
-    });
-  }
-);
+// exports.helloTXD = onRequest(
+//   { region: REGION },
+//   (req, res) => {
+//     logger.info("TXD Cloud Functions is running");
+// 
+//     res.status(200).json({
+//       success: true,
+//       message: "Hello TXD! Cloud Functions is working.",
+//       project: "txd-2-700e0",
+//       region: REGION,
+//     });
+//   }
+// );
 
 // ======================================================
 // 2. FUNCTION SOC MILESTONE NOTIFICATION
